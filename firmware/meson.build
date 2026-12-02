@@ -20,7 +20,10 @@ app_names = [
 requested_app = get_option('app')
 if requested_app == 'all'
   apps_to_build = app_names
-elif requested_app in app_names
+  if get_option('test_shared_library')
+    apps_to_build += ['test_shared_library']
+  endif
+elif requested_app in app_names or requested_app == 'test_shared_library'
   apps_to_build = [requested_app]
 else
   error('Unknown application: ' + requested_app)
@@ -153,12 +156,33 @@ foreach app_name : apps_to_build
     build_by_default: true,
   )
 
+  app_extra_sources = []
+  if app_name == 'test_shared_library'
+    module_object = custom_target('shared-module-object',
+      input: files(app_dir / 'module.c'), output: 'shared-module.o',
+      command: [clang, '-target', 'powerpc-unknown-elf', '-mcpu=ppe42',
+        '-msoft-float', '-fPIC', '-msdata=none', '-O2', '-ffreestanding',
+        '-fno-builtin', '-fno-stack-protector', '-fno-unwind-tables',
+        '-fno-asynchronous-unwind-tables', '-c', '@INPUT@', '-o', '@OUTPUT@'])
+    module_elf = custom_target('shared-module', input: module_object,
+      output: 'shared-module.so',
+      command: [ld_lld, '-shared', '-z', 'text', '-z', 'now',
+        '-z', 'max-page-size=16', '--hash-style=sysv', '@INPUT@', '-o', '@OUTPUT@'])
+    app_extra_sources = files(app_dir / 'loader.c')
+    module_disassembly = custom_target('shared-module-disassembly',
+      input: module_elf, output: 'shared-module.dis',
+      command: [llvm_objdump, '-d', '--mcpu=ppe42', '-mllvm',
+        '-ppc-asm-full-reg-names', '@INPUT@'], capture: true, build_by_default: true)
+    ppe42_disassemblies += [module_disassembly]
+  endif
+
   firmware_objects = static_library(
     app_name + '-objects',
     files('vectors.S'),
     files('startup.s'),
     runtime_sources,
     app_source,
+    app_extra_sources,
     include_directories: sbe_include,
     pic: false,
     c_args: [
