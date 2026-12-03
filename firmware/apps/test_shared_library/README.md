@@ -3,6 +3,12 @@
 This application needs the PPE42 PIC/shared-module compiler changes. It is
 opt-in so ordinary firmware CI can continue using the locked release.
 
+The shared module is compiled with `-Oz -flto=full`, then linked through LLD's
+full-LTO pipeline. The embedded MLGO inliner is selected at both compilation
+and LTO link time with `-enable-ml-inliner=release`. LLD uses `--lto-O2` for its
+optimization pipeline; the IR retains the `-Oz` size attributes. This requires
+a candidate toolchain with the embedded MLGO model in both Clang and LLD.
+
 With the candidate toolchain staged, build through the common entry point:
 
 ```sh

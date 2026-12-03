@@ -161,12 +161,14 @@ foreach app_name : apps_to_build
     module_object = custom_target('shared-module-object',
       input: files(app_dir / 'module.c'), output: 'shared-module.o',
       command: [clang, '-target', 'powerpc-unknown-elf', '-mcpu=ppe42',
-        '-msoft-float', '-fPIC', '-msdata=none', '-O2', '-ffreestanding',
+        '-msoft-float', '-fPIC', '-msdata=none', '-Oz', '-flto=full',
+        '-mllvm', '-enable-ml-inliner=release', '-ffreestanding',
         '-fno-builtin', '-fno-stack-protector', '-fno-unwind-tables',
         '-fno-asynchronous-unwind-tables', '-c', '@INPUT@', '-o', '@OUTPUT@'])
     module_elf = custom_target('shared-module', input: module_object,
       output: 'shared-module.so',
-      command: [ld_lld, '-shared', '-z', 'text', '-z', 'now',
+      command: [ld_lld, '-shared', '--lto-O2',
+        '-mllvm', '-enable-ml-inliner=release', '-z', 'text', '-z', 'now',
         '-z', 'max-page-size=16', '--hash-style=sysv', '@INPUT@', '-o', '@OUTPUT@'])
     app_extra_sources = files(app_dir / 'loader.c')
     module_disassembly = custom_target('shared-module-disassembly',
