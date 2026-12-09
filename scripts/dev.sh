@@ -10,6 +10,9 @@ install_dir="${SBE_LLVM_INSTALL_DIR:-${PACKAGE_DIR:-${repo_root}/build/toolchain
 expected_arch="${SBE_LLVM_EXPECTED_ARCH:-}"
 engine=docker
 image=sbe-forge-dev:latest
+toolchain_image="${SBE_LLVM_TOOLCHAIN_IMAGE:-}"
+cache_from="${SBE_CONTAINER_CACHE_FROM:-}"
+cache_to="${SBE_CONTAINER_CACHE_TO:-}"
 base_image="${SBE_LLVM_BASE_IMAGE:-fedora:45}"
 host_compiler="${SBE_LLVM_HOST_COMPILER:-system}"
 cmake_args=()
@@ -23,13 +26,16 @@ Usage: scripts/dev.sh [options] [-- CMake arguments]
                            prepare-model, configure, build-deps, build, build-test, runtime,
                            stage, check, test, test-entrypoint, test-unit,
                            test-compiler, test-package, firmware, fetch, host,
-                           cache-start, cache-report, or archive
+                           cache-start, cache-report, archive, or image
   --expect-arch ARCH        Verify native host architecture (host/all phases)
   --llvm-source DIR        Use this LLVM checkout without updating a submodule
   --build-dir DIR          Compiler build tree
   --install-dir DIR        Staged toolchain consumed by firmware tests
   --engine COMMAND         Container engine (default: docker)
-  --image NAME             Development image name
+  --image NAME             Dependency image name
+  --toolchain-image NAME   Export a toolchain image after all, or with phase image
+  --cache-from SPEC        Docker Buildx cache import (optional)
+  --cache-to SPEC          Docker Buildx cache export (optional)
   --base-image IMAGE       Container base (default: fedora:45)
   --host-compiler NAME     Compiler building LLVM: system (default), clang, gcc
   -h, --help               Show this help
@@ -45,7 +51,7 @@ while (( $# )); do
   case "$1" in
     --native) mode=native; shift;;
     --container) mode=container; shift;;
-    --phase|--llvm-source|--build-dir|--install-dir|--engine|--image|--expect-arch|--base-image|--host-compiler)
+    --phase|--llvm-source|--build-dir|--install-dir|--engine|--image|--expect-arch|--base-image|--host-compiler|--toolchain-image|--cache-from|--cache-to)
       if (( $# < 2 )) || [[ -z "$2" ]]; then echo "Missing value for $1" >&2; exit 2; fi
       case "$1" in
         --phase) phase="$2";;
@@ -55,6 +61,9 @@ while (( $# )); do
         --install-dir) install_dir="$2";;
         --engine) engine="$2";;
         --image) image="$2";;
+        --toolchain-image) toolchain_image="$2";;
+        --cache-from) cache_from="$2";;
+        --cache-to) cache_to="$2";;
         --base-image) base_image="$2";;
         --host-compiler) host_compiler="$2";;
       esac
@@ -70,11 +79,23 @@ case "$host_compiler" in
 esac
 export SBE_LLVM_HOST_COMPILER="$host_compiler"
 case "$phase" in
-  all|deps|prepare|prepare-tensorflow|prepare-model|configure|build-deps|build|build-test|runtime|stage|check|archive|firmware|fetch|test|test-entrypoint|test-unit|test-compiler|test-package|host|cache-start|cache-report) ;;
+  all|deps|prepare|prepare-tensorflow|prepare-model|configure|build-deps|build|build-test|runtime|stage|check|archive|firmware|fetch|test|test-entrypoint|test-unit|test-compiler|test-package|host|cache-start|cache-report|image) ;;
   *) echo "Unknown phase: $phase" >&2; exit 2;;
 esac
 if (( cmake_arg_count )) && [[ "$phase" != all && "$phase" != build-test && "$phase" != configure ]]; then
   echo 'CMake arguments require --phase all, --phase build-test or --phase configure' >&2; exit 2
+fi
+if [[ -n "$toolchain_image" && "$phase" != all && "$phase" != image ]]; then
+  echo '--toolchain-image requires --phase all or --phase image' >&2; exit 2
+fi
+if [[ "$phase" == image && -z "$toolchain_image" ]]; then
+  echo '--phase image requires --toolchain-image NAME' >&2; exit 2
+fi
+if [[ -n "$cache_from$cache_to" && "${engine##*/}" != docker ]]; then
+  echo '--cache-from/--cache-to require Docker Buildx' >&2; exit 2
+fi
+if [[ "$mode" == native && "$phase" == all && -n "$toolchain_image" && "$(uname -s)" != Linux ]]; then
+  echo 'Use --container to build a Linux toolchain image on this host' >&2; exit 2
 fi
 # Resolve overrides before either script changes directory. Keep identical paths
 # inside containers so compiler caches and user-selected outputs remain usable.
@@ -125,6 +146,66 @@ test_firmware() (
   exec "$repo_root/scripts/test-firmware.sh"
 )
 
+temporary_dirs=()
+cleanup() {
+  local directory
+  for directory in ${temporary_dirs[@]+"${temporary_dirs[@]}"}; do
+    rm -rf -- "$directory"
+  done
+}
+trap cleanup EXIT
+
+make_image_context() {
+  context="$(mktemp -d)"
+  temporary_dirs+=("$context")
+  mkdir -p "$context/llvm-project/utils/ppe42"
+  cp "$driver" "$context/llvm-project/utils/ppe42/build-toolchain.sh"
+  cp "$source_dir/utils/ppe42/toolchain-environment.sh" \
+    "$context/llvm-project/utils/ppe42/toolchain-environment.sh"
+}
+
+build_image() {
+  local target="$1" tag="$2"
+  local command=("$engine" build)
+  if [[ -n "$cache_from$cache_to" ]]; then
+    command=("$engine" buildx build --load)
+    if [[ -n "$cache_from" ]]; then command+=(--cache-from "$cache_from"); fi
+    if [[ -n "$cache_to" ]]; then command+=(--cache-to "$cache_to"); fi
+  fi
+  "${command[@]}" --file "$repo_root/Dockerfile" --target "$target" \
+    --tag "$tag" --build-arg "BASE_IMAGE=$base_image" \
+    --build-arg "HOST_COMPILER=$host_compiler" "$context"
+}
+
+validate_image_toolchain() {
+  local tool
+  for tool in clang ld.lld lldb; do
+    if [[ ! -x "$install_dir/bin/$tool" ]]; then
+      echo "Staged toolchain missing $install_dir/bin/$tool; build or stage it first" >&2
+      return 1
+    fi
+  done
+  if [[ ! -f "$install_dir/manifest.json" ]] || \
+     ! grep -Eq '"host"[[:space:]]*:[[:space:]]*"linux-(x86_64|aarch64)"' "$install_dir/manifest.json"; then
+    echo 'A toolchain image requires a staged Linux toolchain; use --container to build one' >&2
+    return 1
+  fi
+}
+
+export_toolchain_image() {
+  validate_image_toolchain
+  make_image_context
+  mkdir -p "$context/toolchain"
+  cp -a "$install_dir/." "$context/toolchain/"
+  build_image toolchain "$toolchain_image"
+  printf 'Toolchain image ready: %s\n' "$toolchain_image"
+}
+
+if [[ "$phase" == image ]]; then
+  export_toolchain_image
+  exit
+fi
+
 if [[ "$mode" == native ]]; then
   if [[ "$phase" == fetch ]]; then
     exec "$repo_root/scripts/fetch-toolchain.sh"
@@ -137,7 +218,10 @@ if [[ "$mode" == native ]]; then
     if [[ "$phase" == all ]]; then driver_phase=build-test; fi
     "$repo_root/scripts/build-llvm.sh" "$driver_phase" ${cmake_args[@]+"${cmake_args[@]}"}
     test_firmware
-    if [[ "$phase" == all ]]; then exec "$repo_root/scripts/build-llvm.sh" archive; fi
+    if [[ "$phase" == all ]]; then
+      "$repo_root/scripts/build-llvm.sh" archive
+      if [[ -n "$toolchain_image" ]]; then export_toolchain_image; fi
+    fi
     exit
   elif [[ "$phase" == firmware ]]; then
     test_firmware
@@ -147,15 +231,10 @@ if [[ "$mode" == native ]]; then
   fi
 fi
 
-# Only the selected driver's source is needed to prepare the image. This also
-# lets LLVM CI test its candidate checkout rather than the submodule's pin.
-context="$(mktemp -d)"
-trap 'rm -rf -- "$context"' EXIT
-mkdir -p "$context/llvm-project/utils/ppe42" "$build_dir" "$install_dir"
-cp "$driver" "$context/llvm-project/utils/ppe42/build-toolchain.sh"
-cp "$source_dir/utils/ppe42/toolchain-environment.sh" "$context/llvm-project/utils/ppe42/toolchain-environment.sh"
-"$engine" build --file "$repo_root/Dockerfile" --tag "$image" --build-arg "BASE_IMAGE=$base_image" \
-  --build-arg "HOST_COMPILER=$host_compiler" "$context"
+# The dependency target does not copy build outputs or the source checkout.
+make_image_context
+mkdir -p "$build_dir" "$install_dir"
+build_image dependencies "$image"
 # Preserve /workspace for existing local CMake build trees. External CI paths
 # are mounted unchanged, allowing the packaged candidate to be checked as-is.
 container_path() {
@@ -185,3 +264,5 @@ fi
   --native --host-compiler "$host_compiler" --phase "$phase" --llvm-source "$(container_path "$source_dir")" \
   --build-dir "$(container_path "$build_dir")" --install-dir "$(container_path "$install_dir")" \
   -- ${cmake_args[@]+"${cmake_args[@]}"}
+
+if [[ -n "$toolchain_image" ]]; then export_toolchain_image; fi

@@ -47,13 +47,21 @@ sys.exit(int(os.environ.get('FAIL_CODE', '0')) if KIND == 'driver' else
         self.program(self.bin / 'git', "raise SystemExit('Candidate checkout must not be updated')\n")
         self.program(self.bin / 'docker', '''import json, os, pathlib, sys
 args = sys.argv[1:]
-if args[0] == 'build':
-    driver = pathlib.Path(args[-1]) / 'llvm-project/utils/ppe42/build-toolchain.sh'
+if args[0] == 'build' or args[:2] == ['buildx', 'build']:
+    context = pathlib.Path(args[-1])
+    driver = context / 'llvm-project/utils/ppe42/build-toolchain.sh'
     assert driver.read_text() == pathlib.Path(os.environ['EXPECTED_DRIVER']).read_text()
     assert (driver.parent / 'toolchain-environment.sh').read_text() == 'initialize() { :; }\\n'
     assert os.access(driver.parent / 'toolchain-environment.sh', os.X_OK)
+    if args[args.index('--target') + 1] == 'toolchain':
+        assert (context / 'toolchain/bin/clang').exists()
+        assert (context / 'toolchain/bin/clang++').is_symlink()
+        assert not (context / 'toolchain/.git').exists()
+        assert not (context / 'toolchain/build').exists()
 with open(os.environ['RECORD'], 'a') as log:
     log.write(json.dumps({'kind': 'docker', 'args': args}) + '\\n')
+if args[0] == 'run':
+    sys.exit(int(os.environ.get('FAIL_CONTAINER_RUN', '0')))
 ''')
         self.env = {k: v for k, v in os.environ.items()
                     if not k.startswith('SBE_LLVM_') and k not in ('BUILD_DIR', 'PACKAGE_DIR')}
@@ -65,7 +73,7 @@ with open(os.environ['RECORD'], 'a') as log:
         path.chmod(0o755)
 
     def run_dev(self, *args, expect=0, extra_env=None, script='dev.sh'):
-        result = subprocess.run(['bash', str(self.forge / 'scripts' / script), *args],
+        result = subprocess.run(['bash', '--noprofile', '--norc', str(self.forge / 'scripts' / script), *args],
                                 cwd=self.root, env=dict(self.env, **(extra_env or {})),
                                 capture_output=True, text=True)
         self.assertEqual(result.returncode, expect, result.stdout + result.stderr)
@@ -132,7 +140,8 @@ with open(os.environ['RECORD'], 'a') as log:
         self.assertEqual(events[-2]['host_environment'], 'loaded')
 
     def test_firmware_failure_prevents_archive_creation(self):
-        events = self.native(extra_env={'FAIL_FIRMWARE': '23'}, expect=23)
+        args = ('--toolchain-image', 'ppe42:local') if sys.platform.startswith('linux') else ()
+        events = self.native(*args, extra_env={'FAIL_FIRMWARE': '23'}, expect=23)
         self.assertEqual([e['kind'] for e in events], ['entry-tests', 'driver', 'firmware'])
         self.assertFalse(any(e['args'] == ['archive'] for e in events))
 
@@ -152,8 +161,71 @@ with open(os.environ['RECORD'], 'a') as log:
         self.assertIn('--native', run)
         self.assertIn('CCACHE_DIR=/workspace/build/llvm/ccache', run)
 
+    def staged_toolchain(self, host='linux-x86_64'):
+        stage = self.forge / 'build/toolchain'
+        (stage / 'bin').mkdir(parents=True)
+        for name in ('clang', 'ld.lld', 'lldb'):
+            self.program(stage / 'bin' / name, '')
+        (stage / 'bin/clang++').symlink_to('clang')
+        (stage / 'manifest.json').write_text(json.dumps({'host': host}))
+        return stage
+
+    def test_image_phase_exports_existing_toolchain_without_building_llvm(self):
+        self.staged_toolchain()
+        events = self.run_dev('--llvm-source', str(self.source), '--phase', 'image',
+                              '--toolchain-image', 'ppe42:local')
+        self.assertEqual([e['kind'] for e in events], ['docker'])
+        args = events[0]['args']
+        self.assertEqual(args[args.index('--target') + 1], 'toolchain')
+        self.assertEqual(args[args.index('--tag') + 1], 'ppe42:local')
+        self.assertFalse(Path(args[-1]).exists())
+
+    def test_container_export_runs_after_successful_build(self):
+        self.staged_toolchain()
+        events = self.run_dev('--llvm-source', str(self.source),
+                              '--toolchain-image', 'ppe42:local')
+        self.assertEqual([e['args'][0] for e in events], ['build', 'run', 'build'])
+        self.assertEqual(events[-1]['args'][events[-1]['args'].index('--target') + 1],
+                         'toolchain')
+        self.assertNotIn('--toolchain-image', events[1]['args'])
+
+    def test_failed_container_build_does_not_export_an_image(self):
+        events = self.run_dev('--llvm-source', str(self.source),
+                              '--toolchain-image', 'ppe42:local', expect=23,
+                              extra_env={'FAIL_CONTAINER_RUN': '23'})
+        self.assertEqual([e['args'][0] for e in events], ['build', 'run'])
+
+    @unittest.skipUnless(sys.platform.startswith('linux'), 'native export builds a Linux toolchain')
+    def test_native_export_runs_after_firmware_and_archive(self):
+        self.staged_toolchain()
+        events = self.native('--toolchain-image', 'ppe42:local')
+        self.assertEqual([e['kind'] for e in events],
+                         ['entry-tests', 'driver', 'firmware', 'driver', 'docker'])
+        self.assertEqual(events[-2]['args'], ['archive'])
+
+    def test_export_rejects_missing_or_darwin_toolchain_before_container_build(self):
+        self.run_dev('--llvm-source', str(self.source), '--phase', 'image',
+                     '--toolchain-image', 'ppe42:local', expect=1)
+        self.staged_toolchain('darwin-arm64')
+        self.assertEqual(self.run_dev('--llvm-source', str(self.source), '--phase', 'image',
+                                     '--toolchain-image', 'ppe42:local', expect=1), [])
+
+    def test_image_phase_supports_architecture_scoped_buildx_cache(self):
+        self.staged_toolchain()
+        events = self.run_dev('--llvm-source', str(self.source), '--phase', 'image',
+                              '--toolchain-image', 'ppe42:local',
+                              '--cache-from', 'type=gha,scope=ppe42-arm64',
+                              '--cache-to', 'type=gha,scope=ppe42-arm64,mode=max')
+        args = events[0]['args']
+        self.assertEqual(args[:3], ['buildx', 'build', '--load'])
+        self.assertIn('type=gha,scope=ppe42-arm64', args)
+        self.assertIn('type=gha,scope=ppe42-arm64,mode=max', args)
+
     def test_invalid_arguments_fail_before_build(self):
-        for args in (('--phase', 'invalid'), ('--phase',), ('--bogus',), ('--phase', 'check', '--', '-DFOO=ON')):
+        for args in (('--phase', 'invalid'), ('--phase',), ('--bogus',), ('--phase', 'check', '--', '-DFOO=ON'),
+                     ('--phase', 'image'),
+                     ('--phase', 'check', '--toolchain-image', 'ppe42:local'),
+                     ('--engine', 'podman', '--cache-to', 'type=gha')):
             with self.subTest(args=args):
                 self.assertEqual(self.run_dev(*args, expect=2), [])
 

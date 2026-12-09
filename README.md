@@ -45,6 +45,66 @@ Preparation also validates and reuses an installed TensorFlow version instead
 of running pip again. Container ccache data persists under the selected compiler
 build directory.
 
+### Export a ready-to-use toolchain container
+
+Build and validate the toolchain, then export it with the dependency environment:
+
+```sh
+./scripts/dev.sh --toolchain-image sbe-ppe42:local
+```
+
+To package a toolchain that is already staged, without compiling LLVM again:
+
+```sh
+./scripts/dev.sh --phase image --toolchain-image sbe-ppe42:local \
+  --install-dir /path/to/linux/toolchain
+```
+
+The image contains the build dependencies (including CMake, Ninja, Meson,
+Python 3.11, Rust and TensorFlow), the MLGO preparation dependencies, and the
+complete staged PPE42 toolchain at `/opt/ppe42-toolchain`. Clang, LLD, LLDB and
+the LLVM utilities are on `PATH`; `PPETOOLS` and `SBE_LLVM_INSTALL_DIR` point to
+the staged installation. `CC` and `CXX` select the system host compiler for
+native build helpers. The LLVM source, build tree and firmware sources remain
+outside the image. Neither host mounts nor a running-container snapshot are
+used to preserve the toolchain.
+
+Use the image directly or as the base of another image:
+
+```sh
+docker run --rm -it -v "$PWD:/workspace" sbe-ppe42:local
+```
+
+```dockerfile
+FROM sbe-ppe42:local
+COPY . /workspace/my-firmware
+WORKDIR /workspace/my-firmware
+```
+
+`--phase image` works with either execution mode. It requires a staged Linux
+package for the container's native architecture; macOS toolchain binaries cannot
+run in a Linux image. On Apple Silicon, the default container build produces a
+Linux ARM64 toolchain. The image is checked with an MLGO-enabled PPE42 compile,
+a runtime-library link, and tool version commands before being tagged locally.
+
+Local layer caching uses the selected container engine. CI can also pass
+`--cache-from` and `--cache-to` Buildx cache specifications; these options require
+Docker with Buildx and support registry caches kept separately per architecture.
+Creating a local image does not push it to a registry.
+
+After these changes are merged, LLVM tagged-release CI publishes Linux x86-64
+and ARM64 images and a combined tag:
+
+```dockerfile
+FROM ghcr.io/manojkiraneda/sbe-forge-ppe42:ppe42-toolchain-v<VERSION>
+```
+
+Architecture-specific tags append `-linux-x86_64` or `-linux-aarch64`. Registry
+publishing runs only for toolchain release tags after the existing toolchain
+checks pass, and reuses the tested archives rather than rebuilding LLVM. GHCR
+package visibility is controlled separately by the repository owner; set the
+package to public if it should be pullable without authentication.
+
 ### Native builds and individual phases
 
 Use `--native` on a configured host, including macOS. Native hosts need Python
