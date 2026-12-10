@@ -1,6 +1,6 @@
 repository=manojkiraneda/sbe-forge-llvm-project
-version=ppe42-toolchain-v0.1.12
-llvm_sha=14cbd95623366f4ec09fff143f67b2282ba94845
+version=ppe42-toolchain-v0.1.13
+llvm_sha=634355b5a74f3a1be1899d8fa7bc8cdefe656863
 platform=linux-x86_64
 asset=sbe-ppe42-toolchain-linux-x86_64.tar.zst
-sha256=b597f3e578b25071127bb434133fc66165cb2a3e6a3e73af24bb48cd25d6a021
+sha256=84a2f1c6f50bf60109b1f9f838fceeab997b33289db8eeb161e5217dcd50adb4
