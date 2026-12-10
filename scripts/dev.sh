@@ -180,12 +180,46 @@ build_image() {
     esac
   fi
   command+=(--file "$recipe" --target "$target" --tag "$tag")
+  if [[ "$target" == dependencies ]]; then
+    command+=(--label "io.sbe-forge.dependencies.sha256=$(dependency_fingerprint)")
+  fi
   if [[ -n "$dependency" ]]; then
     command+=(--build-arg "DEPENDENCY_IMAGE=$dependency")
   else
     command+=(--build-arg "BASE_IMAGE=$base_image" --build-arg "HOST_COMPILER=$host_compiler")
   fi
   "${command[@]}" "$context"
+}
+
+dependency_fingerprint() {
+  # Hash content, not checkout paths or timestamps. Only dependency-stage inputs
+  # belong here: firmware/compiler source edits do not change this environment.
+  local digest=(sha256sum)
+  if ! command -v sha256sum >/dev/null 2>&1; then digest=(shasum -a 256); fi
+  {
+    printf '%s\0' 'sbe-forge-dependencies-v1' "$base_image" "$host_compiler"
+    awk '/^FROM dependencies AS toolchain$/ { exit } { print }' "$repo_root/Dockerfile"
+    printf '\0'
+    cat "$context/llvm-project/utils/ppe42/toolchain-environment.sh"
+    printf '\0'
+    cat "$context/llvm-project/utils/ppe42/build-toolchain.sh"
+  } | "${digest[@]}" | awk '{ print $1 }'
+}
+
+ensure_dependency_image() {
+  local fingerprint existing
+  fingerprint="$(dependency_fingerprint)"
+  # Explicit cache options must still reach Buildx so it can import/export cache.
+  if [[ -z "$cache_from$cache_to" ]]; then
+    existing="$("$engine" image inspect --format \
+      '{{ index .Config.Labels "io.sbe-forge.dependencies.sha256" }}' "$image" 2>/dev/null || true)"
+    if [[ "$existing" == "$fingerprint" ]]; then
+      printf 'Reusing unchanged dependency image: %s\n' "$image"
+      return
+    fi
+  fi
+  printf 'Preparing dependency image: %s\n' "$image"
+  build_image dependencies "$image"
 }
 
 # Derive the export recipe from its canonical stage. A local dependency image
@@ -275,7 +309,7 @@ fi
 # The dependency target does not copy build outputs or the source checkout.
 make_image_context
 mkdir -p "$build_dir" "$install_dir"
-build_image dependencies "$image"
+ensure_dependency_image
 # Preserve /workspace for existing local CMake build trees. External CI paths
 # are mounted unchanged, allowing the packaged candidate to be checked as-is.
 container_path() {

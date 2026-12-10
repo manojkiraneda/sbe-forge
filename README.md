@@ -1,122 +1,171 @@
 # SBE Forge
 
 SBE Forge is the integration workspace for the PPE42 LLVM toolchain, firmware
-runtime, example applications, and ISA-conformance checks.
+runtime, example applications, and ISA-conformance checks. Use a released
+container to build firmware immediately, or build and test the compiler from
+source with the same entry point used by LLVM CI.
 
-The downstream compiler is maintained as ordinary commits in the
-`llvm-project` submodule. This repository pins one tested compiler commit and
-contains no patch-application or LLVM source-download machinery.
+## Build firmware with a released toolchain
 
-## Repository layout
-
-```text
-llvm-project/   PPE42 LLVM fork, pinned as a Git submodule
-firmware/       startup, runtime, applications, and native tests
-tools/          disassembly and compiler-debug analysis tools
-coredump/       Simics SPPE core capture script and LLDB instructions
-docs/           PPE42 ISA notes and backend documentation
-scripts/        reproducible build and validation entry points
-```
-
-## Clone and build
+Clone SBE Forge and run the toolchain container selected by `toolchain.lock`:
 
 ```sh
-git clone --recurse-submodules <sbe-forge-url>
+git clone https://github.com/manojkiraneda/sbe-forge.git
 cd sbe-forge
-./scripts/dev.sh
+toolchain_version="$(sed -n 's/^version=//p' toolchain.lock)"
+docker run --rm --pull=missing \
+  --volume "$PWD:/workspace:Z" --workdir /workspace \
+  "ghcr.io/manojkiraneda/sbe-forge-ppe42:$toolchain_version" \
+  ./scripts/dev.sh --native --phase firmware \
+  --install-dir /opt/ppe42-toolchain
 ```
 
-If the repository was cloned without submodules:
+This uses the **already compiled toolchain** inside the image. It builds and
+tests the example firmware without downloading LLVM sources, installing build
+dependencies, or compiling LLVM. Docker pulls the image only if it is missing
+locally; subsequent runs use the local image directly. Docker selects the Linux
+x86-64 or ARM64 image for the host, including Linux ARM64 on Apple Silicon.
+Use the same container engine and user account between runs so the local images
+remain visible. `--engine podman` selects Podman for `dev.sh`; direct `docker`
+commands in this README can also be run with `podman`.
+
+Release images contain the build dependencies, TensorFlow/MLGO preparation,
+and the complete PPE42 toolchain at `/opt/ppe42-toolchain`. Clang, LLD, LLDB and
+the LLVM utilities are on `PATH`; `PPETOOLS` and `SBE_LLVM_INSTALL_DIR` point to
+that installation. `CC` and `CXX` select the system compiler for native helpers.
+The image contains no LLVM checkout, compiler build tree, or firmware sources.
+Firmware sources and build outputs stay in the mounted checkout.
+
+Both the default source-build environment and the published Linux toolchain
+images use **Fedora 45** as their base. The published image adds the prepared
+dependencies and compiled toolchain on top of that Fedora base.
+
+To open a shell or build another image on top of it:
+
+```sh
+docker run --rm -it --pull=missing \
+  --volume "$PWD:/workspace:Z" --workdir /workspace \
+  "ghcr.io/manojkiraneda/sbe-forge-ppe42:$toolchain_version"
+```
+
+```dockerfile
+FROM ghcr.io/manojkiraneda/sbe-forge-ppe42:ppe42-toolchain-v<VERSION>
+COPY . /workspace/my-firmware
+WORKDIR /workspace/my-firmware
+```
+
+Tagged LLVM releases publish a combined image tag and architecture-specific
+`-linux-x86_64` and `-linux-aarch64` tags after toolchain checks pass. These images
+use the tested release archives. GHCR package visibility is controlled by the
+repository owner; private packages require authentication.
+
+### Use a release on a configured native host
+
+For the host platform recorded in `toolchain.lock` (currently Linux x86-64),
+install the archive and build firmware directly:
+
+```sh
+./scripts/dev.sh --native --phase fetch
+./scripts/dev.sh --native --phase firmware
+```
+
+The lock pins the release, compiler commit, archive and SHA-256 checksum. Fetch
+reuses a previously downloaded archive, verifies its checksum and compiler
+manifest, and extracts it into `build/toolchain`. The host supplies the firmware
+build dependencies. Neither command builds LLVM or requires its submodule.
+
+## Build the toolchain from source
+
+Initialize the pinned compiler checkout, then use `dev.sh`:
 
 ```sh
 git submodule update --init --recursive
+./scripts/dev.sh --container --base-image fedora:45 --host-compiler clang
 ```
 
-`dev.sh` is the common build-and-test entry point used locally and by LLVM CI.
-Its default container build installs dependencies, builds Clang/LLD/LLDB with
-MLGO, runs the compiler regressions, stages and checks the toolchain, builds/tests
-firmware and its disassembly, then creates the archive only after validation
-succeeds.
+Container execution is the default, so `./scripts/dev.sh` also works. The full
+build prepares dependencies and MLGO, configures and builds Clang/LLD/LLDB,
+runs compiler regressions, stages and checks the toolchain, builds/tests firmware
+and its disassembly, and creates the archive after validation succeeds.
 
-TensorFlow is installed in a cached base-image layer. Model download/extraction
-is a later layer; a failure there preserves the installed TensorFlow wheel.
-Compiler/model script changes do not invalidate the stable dependency layers.
-Preparation also validates and reuses an installed TensorFlow version instead
-of running pip again. Container ccache data persists under the selected compiler
-build directory.
+### Repeat builds and reuse
 
-### Export a ready-to-use toolchain container
+When the dependency inputs are unchanged, `dev.sh` **uses the existing local
+dependency image directly**, skipping the image build command. It records a
+content fingerprint covering the base-image reference, host compiler, Dockerfile
+dependency stage, and shared environment/build preparation scripts.
 
-Build and validate the toolchain, then export it with the dependency environment:
+If the image is missing or these inputs change, `dev.sh` rebuilds it using the
+container engine's layer cache. An image created before fingerprinting is checked
+through the builder once and then receives the label needed for direct reuse.
+TensorFlow installation and model preparation have separate cached layers, so
+later preparation changes preserve the earlier dependency layers.
+
+Compiler backend and firmware source changes do not invalidate the dependency
+image. The compiler build tree and ccache persist under `build/llvm`, and Ninja
+rebuilds affected outputs. Repeating the full command still runs configuration,
+validation and packaging; it does not substitute an older compiled toolchain
+for changed compiler sources. Keep the same build directory and container engine
+between runs. Use separate build directories when changing host compilers or
+switching between native and container builds.
+
+The dependency-image fingerprint compares the base-image **reference**; it does
+not poll a mutable tag such as `fedora:45` for updates. Use a digest-pinned
+`--base-image IMAGE@sha256:...` when a fixed base is required. Dependency-image
+reuse and compiler build caching make repeated builds faster; the released-image
+workflow above is the direct route when the compiler itself needs no changes.
+
+### Export your compiled toolchain as an image
+
+A source build produces staged files and an archive by default. To also create
+a reusable local toolchain image after validation:
 
 ```sh
-./scripts/dev.sh --toolchain-image sbe-ppe42:local
+./scripts/dev.sh --container --base-image fedora:45 --host-compiler clang \
+  --toolchain-image sbe-ppe42:local
 ```
 
-To package a toolchain that is already staged, without compiling LLVM again:
+If the toolchain is already staged, export it without compiling LLVM again:
 
 ```sh
 ./scripts/dev.sh --phase image --toolchain-image sbe-ppe42:local \
   --install-dir /path/to/linux/toolchain
 ```
 
-Local export reuses the dependency image selected by `--image` (default:
-`sbe-forge-dev:latest`). It builds only the final toolchain layer; Podman uses
-`--pull=never` for that step. If this dependency image is missing, the script
-prepares it once with the requested base image and host compiler. Use the same
-container engine and user account as the original build so the image is visible.
-Explicit Buildx cache options retain the full cached multi-stage build for CI.
+The two image options serve different purposes:
 
-The image contains the build dependencies (including CMake, Ninja, Meson,
-Python 3.11, Rust and TensorFlow), the MLGO preparation dependencies, and the
-complete staged PPE42 toolchain at `/opt/ppe42-toolchain`. Clang, LLD, LLDB and
-the LLVM utilities are on `PATH`; `PPETOOLS` and `SBE_LLVM_INSTALL_DIR` point to
-the staged installation. `CC` and `CXX` select the system host compiler for
-native build helpers. The LLVM source, build tree and firmware sources remain
-outside the image. Neither host mounts nor a running-container snapshot are
-used to preserve the toolchain.
+| Option | Default | Contents |
+| --- | --- | --- |
+| `--image` | `sbe-forge-dev:latest` | Dependencies and MLGO preparation for source builds |
+| `--toolchain-image` | No export | Dependencies plus your compiled, staged toolchain |
 
-Use the image directly or as the base of another image:
+Local export uses the selected dependency image directly and prepares it only
+if missing. The final export step disables pulls (`--pull=never` for Podman).
+It copies the staged installation, then checks tool versions, an MLGO-enabled
+PPE42 compile and a runtime-library link before tagging the image. Use the same
+`--image` name as the original build; to change its dependency environment, run
+a source-build phase with the new base/compiler settings first.
+
+The resulting image has the same toolchain layout as the released images. Run
+firmware builds with it directly:
 
 ```sh
-docker run --rm -it -v "$PWD:/workspace" sbe-ppe42:local
+docker run --rm --pull=missing \
+  --volume "$PWD:/workspace:Z" --workdir /workspace sbe-ppe42:local \
+  ./scripts/dev.sh --native --phase firmware \
+  --install-dir /opt/ppe42-toolchain
 ```
 
-```dockerfile
-FROM sbe-ppe42:local
-COPY . /workspace/my-firmware
-WORKDIR /workspace/my-firmware
-```
+Export requires a staged Linux toolchain for the container's native architecture;
+macOS binaries cannot run in a Linux image. On Apple Silicon, container source
+builds produce a Linux ARM64 toolchain. Creating a local image does not upload
+it to a registry.
 
-`--phase image` works with either execution mode. It requires a staged Linux
-package for the container's native architecture; macOS toolchain binaries cannot
-run in a Linux image. On Apple Silicon, the default container build produces a
-Linux ARM64 toolchain. The image is checked with an MLGO-enabled PPE42 compile,
-a runtime-library link, and tool version commands before being tagged locally.
+## Native builds and individual phases
 
-Local layer caching uses the selected container engine. CI can also pass
-`--cache-from` and `--cache-to` Buildx cache specifications; these options require
-Docker with Buildx and support registry caches kept separately per architecture.
-Creating a local image does not push it to a registry.
-
-After these changes are merged, LLVM tagged-release CI publishes Linux x86-64
-and ARM64 images and a combined tag:
-
-```dockerfile
-FROM ghcr.io/manojkiraneda/sbe-forge-ppe42:ppe42-toolchain-v<VERSION>
-```
-
-Architecture-specific tags append `-linux-x86_64` or `-linux-aarch64`. Registry
-publishing runs only for toolchain release tags after the existing toolchain
-checks pass, and reuses the tested archives rather than rebuilding LLVM. GHCR
-package visibility is controlled separately by the repository owner; set the
-package to public if it should be pullable without authentication.
-
-### Native builds and individual phases
-
-Use `--native` on a configured host, including macOS. Native hosts need Python
+Use `--native` on a configured host, including macOS. Native builds need Python
 3.11 and the build dependencies; `--native --phase deps` installs the supported
-host dependencies. The default container supplies these automatically.
+host dependencies. Container builds supply these automatically.
 
 ```sh
 ./scripts/dev.sh --native
@@ -129,60 +178,51 @@ host dependencies. The default container supplies these automatically.
 ```
 
 The `test` phase reruns the entry-point, compiler, package and firmware checks
-against an existing build. The complete `all` phase runs these around the build
-steps in dependency order. Additional phases include `prepare-tensorflow`,
-`prepare-model`, `runtime`, `stage`, `check`, `archive`, `host`, `cache-start`
-and `cache-report`; see `./scripts/dev.sh --help` for the full list.
+against an existing build. The `all` phase runs these around the build steps in
+dependency order. See `./scripts/dev.sh --help` for all phases and options.
 
 `--llvm-source /path/to/llvm-project` selects an existing candidate checkout
 without updating its submodule or switching its revision. `--build-dir` and
 `--install-dir` override the compiler build tree and staged toolchain.
-`SBE_LLVM_*` overrides remain supported; relative paths use the calling
-directory. `--engine podman` selects another container engine. Use separate
-build directories when switching between native and container environments.
+`SBE_LLVM_*` overrides remain supported; relative paths use the calling directory.
 
-### Application-only development
+`--host-compiler` accepts `system` (the default), `clang` or `gcc`, and works in
+both execution modes. It selects the compiler building LLVM. The corresponding
+environment overrides are `SBE_LLVM_BASE_IMAGE` and `SBE_LLVM_HOST_COMPILER`.
+The container recipe defaults to Fedora 45.
 
-Use the immutable release in `toolchain.lock` to test applications without
-building the compiler:
-
-```sh
-./scripts/dev.sh --native --phase fetch
-./scripts/dev.sh --native --phase firmware
-```
-
-The lock records the release, compiler commit, asset and SHA-256 checksum.
-
-### CI responsibilities
+## CI and caching
 
 LLVM CI calls `dev.sh` phases for dependency preparation, configuration, build,
-regression tests, packaging and firmware validation. Test lists and fixtures
-live in the shared LLVM scripts, so local `all`/`test` uses the same checks.
-CI retains runner selection, checkouts, cache restore/save, artifact upload,
-attestation and tagged release publication. Linux x86 also runs the actual
-container `check` phase against the staged candidate without rebuilding LLVM.
+regression tests, packaging and firmware validation. Shared LLVM scripts own the
+test lists and fixtures. CI handles runner selection, checkouts, cache
+restore/save, artifact upload, attestation and tagged release publication.
+Linux x86-64 also exports and checks a container using the staged candidate.
 
-## Updating the compiler
+CI can pass `--cache-from` and `--cache-to` Docker Buildx cache specifications,
+with registry caches kept separately per architecture. Explicit cache options
+run Buildx so it can import/export cache; they retain the full multi-stage
+recipe because a separate builder cannot use the daemon's local image store.
+Local builds without these options use the fingerprint-based reuse described
+above, with Podman layer caching enabled when a rebuild is needed.
 
-Make backend changes inside `llvm-project` on `ppe42/llvm-21`, commit and push
-them to the LLVM fork, and then commit the updated submodule pointer here.
-Never copy backend changes into this repository as patch files.
+## Repository layout and compiler updates
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) for the release and upstream-update
-workflow.
-
-See [coredump/README.md](coredump/README.md) for capturing Odyssey SPPE cores
-from Simics and inspecting PK threads with LLDB.
-
-Select the container base and the compiler used to build the toolchain with:
-
-```sh
-./scripts/dev.sh --container --base-image fedora:45 --host-compiler clang
+```text
+llvm-project/   PPE42 LLVM fork, pinned as a Git submodule
+firmware/       startup, runtime, applications, and native tests
+tools/          disassembly and compiler-debug analysis tools
+coredump/       Simics SPPE core capture script and LLDB instructions
+docs/           PPE42 ISA notes and backend documentation
+scripts/        build and validation entry points
 ```
 
-`--host-compiler` also accepts `gcc` or `system` (the default), and works with
-`--native`. It selects the host compiler, not the PPE42 target compiler. The
-base image must support the shared dependency installer (Fedora or Ubuntu/Debian)
-and provide Python 3.11. Use a separate `--build-dir` when changing compilers.
-The corresponding environment overrides are `SBE_LLVM_BASE_IMAGE` and
-`SBE_LLVM_HOST_COMPILER`.
+The downstream compiler is maintained as ordinary commits in the `llvm-project`
+submodule. Make backend changes on `ppe42/llvm-21`, commit and push them to the
+LLVM fork, then commit the updated submodule pointer here. This repository pins
+one tested compiler commit and contains no patch-application or LLVM
+source-download machinery.
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for the release and upstream-update
+workflow, and [coredump/README.md](coredump/README.md) for capturing Odyssey SPPE
+cores from Simics and inspecting PK threads with LLDB.
