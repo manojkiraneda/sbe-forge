@@ -60,6 +60,13 @@ To package a toolchain that is already staged, without compiling LLVM again:
   --install-dir /path/to/linux/toolchain
 ```
 
+Local export reuses the dependency image selected by `--image` (default:
+`sbe-forge-dev:latest`). It builds only the final toolchain layer; Podman uses
+`--pull=never` for that step. If this dependency image is missing, the script
+prepares it once with the requested base image and host compiler. Use the same
+container engine and user account as the original build so the image is visible.
+Explicit Buildx cache options retain the full cached multi-stage build for CI.
+
 The image contains the build dependencies (including CMake, Ninja, Meson,
 Python 3.11, Rust and TensorFlow), the MLGO preparation dependencies, and the
 complete staged PPE42 toolchain at `/opt/ppe42-toolchain`. Clang, LLD, LLDB and
