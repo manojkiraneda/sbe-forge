@@ -165,16 +165,42 @@ make_image_context() {
 }
 
 build_image() {
-  local target="$1" tag="$2"
+  local target="$1" tag="$2" recipe="${3:-$repo_root/Dockerfile}" dependency="${4:-}"
   local command=("$engine" build)
   if [[ -n "$cache_from$cache_to" ]]; then
     command=("$engine" buildx build --load)
     if [[ -n "$cache_from" ]]; then command+=(--cache-from "$cache_from"); fi
     if [[ -n "$cache_to" ]]; then command+=(--cache-to "$cache_to"); fi
+  else
+    case "$("$engine" --version 2>/dev/null)" in
+      *[Pp]odman*)
+        command+=(--layers)
+        if [[ -n "$dependency" ]]; then command+=(--pull=never); fi;;
+      *) if [[ -n "$dependency" ]]; then command+=(--pull=false); fi;;
+    esac
   fi
-  "${command[@]}" --file "$repo_root/Dockerfile" --target "$target" \
-    --tag "$tag" --build-arg "BASE_IMAGE=$base_image" \
-    --build-arg "HOST_COMPILER=$host_compiler" "$context"
+  command+=(--file "$recipe" --target "$target" --tag "$tag")
+  if [[ -n "$dependency" ]]; then
+    command+=(--build-arg "DEPENDENCY_IMAGE=$dependency")
+  else
+    command+=(--build-arg "BASE_IMAGE=$base_image" --build-arg "HOST_COMPILER=$host_compiler")
+  fi
+  "${command[@]}" "$context"
+}
+
+# Derive the export recipe from its canonical stage. A local dependency image
+# is already fully prepared, so no Fedora/dependency stages belong in this build.
+make_local_export_recipe() {
+  awk '
+    /^FROM dependencies AS toolchain$/ {
+      print "ARG DEPENDENCY_IMAGE"
+      print "FROM ${DEPENDENCY_IMAGE} AS toolchain"
+      copying=1; found=1; next
+    }
+    copying && /^FROM / { exit }
+    copying { print }
+    END { if (!found) exit 1 }
+  ' "$repo_root/Dockerfile" > "$context/Dockerfile"
 }
 
 validate_image_toolchain() {
@@ -195,9 +221,24 @@ validate_image_toolchain() {
 export_toolchain_image() {
   validate_image_toolchain
   make_image_context
+  if [[ -z "$cache_from$cache_to" ]]; then
+    if "$engine" image inspect "$image" >/dev/null 2>&1; then
+      printf 'Reusing local dependency image: %s\n' "$image"
+    else
+      printf 'Preparing missing local dependency image: %s\n' "$image"
+      build_image dependencies "$image"
+    fi
+    make_local_export_recipe
+  fi
   mkdir -p "$context/toolchain"
   cp -a "$install_dir/." "$context/toolchain/"
-  build_image toolchain "$toolchain_image"
+  if [[ -n "$cache_from$cache_to" ]]; then
+    # A separate Buildx builder cannot see the daemon's local image store.
+    # Keep the full recipe for registry-cached CI builds.
+    build_image toolchain "$toolchain_image"
+  else
+    build_image toolchain "$toolchain_image" "$context/Dockerfile" "$image"
+  fi
   printf 'Toolchain image ready: %s\n' "$toolchain_image"
 }
 

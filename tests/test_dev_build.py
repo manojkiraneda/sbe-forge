@@ -47,6 +47,11 @@ sys.exit(int(os.environ.get('FAIL_CODE', '0')) if KIND == 'driver' else
         self.program(self.bin / 'git', "raise SystemExit('Candidate checkout must not be updated')\n")
         self.program(self.bin / 'docker', '''import json, os, pathlib, sys
 args = sys.argv[1:]
+if args == ['--version']:
+    print('podman version 6.2.1' if os.environ.get('MOCK_PODMAN') else 'Docker version 28.0')
+    raise SystemExit(0)
+if args[:2] == ['image', 'inspect']:
+    raise SystemExit(0 if os.environ.get('MOCK_DEP_IMAGE_PRESENT', '1') == '1' else 1)
 if args[0] == 'build' or args[:2] == ['buildx', 'build']:
     context = pathlib.Path(args[-1])
     driver = context / 'llvm-project/utils/ppe42/build-toolchain.sh'
@@ -58,6 +63,14 @@ if args[0] == 'build' or args[:2] == ['buildx', 'build']:
         assert (context / 'toolchain/bin/clang++').is_symlink()
         assert not (context / 'toolchain/.git').exists()
         assert not (context / 'toolchain/build').exists()
+        if 'DEPENDENCY_IMAGE=sbe-forge-dev:latest' in args:
+            recipe = pathlib.Path(args[args.index('--file') + 1]).read_text()
+            assert 'FROM ${DEPENDENCY_IMAGE} AS toolchain' in recipe
+            assert 'FROM fedora:' not in recipe
+            assert 'prepare-tensorflow' not in recipe
+            assert 'dnf clean' not in recipe
+            assert 'COPY toolchain/' in recipe
+            assert 'enable-ml-inliner=release' in recipe
 with open(os.environ['RECORD'], 'a') as log:
     log.write(json.dumps({'kind': 'docker', 'args': args}) + '\\n')
 if args[0] == 'run':
@@ -179,6 +192,26 @@ if args[0] == 'run':
         self.assertEqual(args[args.index('--target') + 1], 'toolchain')
         self.assertEqual(args[args.index('--tag') + 1], 'ppe42:local')
         self.assertFalse(Path(args[-1]).exists())
+
+    def test_podman_export_reuses_local_image_without_pulling_or_installing(self):
+        self.staged_toolchain()
+        events = self.run_dev('--llvm-source', str(self.source), '--phase', 'image',
+                              '--toolchain-image', 'ppe42:local',
+                              extra_env={'MOCK_PODMAN': '1'})
+        self.assertEqual(len(events), 1)
+        args = events[0]['args']
+        self.assertIn('--pull=never', args)
+        self.assertIn('--layers', args)
+        self.assertIn('DEPENDENCY_IMAGE=sbe-forge-dev:latest', args)
+
+    def test_image_phase_prepares_missing_dependency_image_once(self):
+        self.staged_toolchain()
+        events = self.run_dev('--llvm-source', str(self.source), '--phase', 'image',
+                              '--toolchain-image', 'ppe42:local',
+                              extra_env={'MOCK_DEP_IMAGE_PRESENT': '0'})
+        self.assertEqual([e['args'][e['args'].index('--target') + 1] for e in events],
+                         ['dependencies', 'toolchain'])
+        self.assertIn('DEPENDENCY_IMAGE=sbe-forge-dev:latest', events[-1]['args'])
 
     def test_container_export_runs_after_successful_build(self):
         self.staged_toolchain()
