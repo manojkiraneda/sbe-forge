@@ -50,13 +50,19 @@ args = sys.argv[1:]
 if args == ['--version']:
     print('podman version 6.2.1' if os.environ.get('MOCK_PODMAN') else 'Docker version 28.0')
     raise SystemExit(0)
+image_state = pathlib.Path(os.environ['RECORD'] + '.images')
+images = json.loads(image_state.read_text()) if image_state.exists() else {}
 if args[:2] == ['image', 'inspect']:
-    raise SystemExit(0 if os.environ.get('MOCK_DEP_IMAGE_PRESENT', '1') == '1' else 1)
+    if os.environ.get('MOCK_DEP_IMAGE_PRESENT', '1') != '1':
+        raise SystemExit(1)
+    if '--format' in args:
+        print(images.get(args[-1], '<no value>'))
+    raise SystemExit(0)
 if args[0] == 'build' or args[:2] == ['buildx', 'build']:
     context = pathlib.Path(args[-1])
     driver = context / 'llvm-project/utils/ppe42/build-toolchain.sh'
     assert driver.read_text() == pathlib.Path(os.environ['EXPECTED_DRIVER']).read_text()
-    assert (driver.parent / 'toolchain-environment.sh').read_text() == 'initialize() { :; }\\n'
+    assert (driver.parent / 'toolchain-environment.sh').read_text() == pathlib.Path(os.environ['EXPECTED_DRIVER']).with_name('toolchain-environment.sh').read_text()
     assert os.access(driver.parent / 'toolchain-environment.sh', os.X_OK)
     if args[args.index('--target') + 1] == 'toolchain':
         assert (context / 'toolchain/bin/clang').exists()
@@ -73,6 +79,14 @@ if args[0] == 'build' or args[:2] == ['buildx', 'build']:
             assert 'enable-ml-inliner=release' in recipe
 with open(os.environ['RECORD'], 'a') as log:
     log.write(json.dumps({'kind': 'docker', 'args': args}) + '\\n')
+if args[0] == 'build' or args[:2] == ['buildx', 'build']:
+    if os.environ.get('FAIL_CONTAINER_BUILD'):
+        raise SystemExit(int(os.environ['FAIL_CONTAINER_BUILD']))
+    if args[args.index('--target') + 1] == 'dependencies':
+        label = args[args.index('--label') + 1]
+        assert label.startswith('io.sbe-forge.dependencies.sha256=')
+        images[args[args.index('--tag') + 1]] = label.split('=', 1)[1]
+        image_state.write_text(json.dumps(images))
 if args[0] == 'run':
     sys.exit(int(os.environ.get('FAIL_CONTAINER_RUN', '0')))
 ''')
@@ -173,6 +187,57 @@ if args[0] == 'run':
         self.assertEqual(run[run.index('--install-dir') + 1], '/workspace/build/toolchain')
         self.assertIn('--native', run)
         self.assertIn('CCACHE_DIR=/workspace/build/llvm/ccache', run)
+
+    def test_unchanged_container_runs_directly_without_building_an_image(self):
+        args = ('--llvm-source', str(self.source), '--phase', 'check')
+        first = self.run_dev(*args)
+        # Firmware and compiler changes do not alter the dependency environment.
+        (self.forge / 'firmware').mkdir()
+        (self.forge / 'firmware/example.c').write_text('int updated;\n')
+        (self.source / 'backend.cpp').write_text('// compiler change\n')
+        second = self.run_dev(*args)[len(first):]
+        self.assertEqual([e['args'][0] for e in second], ['run'])
+
+    def test_changed_container_inputs_rebuild_before_running(self):
+        args = ('--llvm-source', str(self.source), '--phase', 'check')
+        previous = len(self.run_dev(*args))
+        for path in (self.forge / 'Dockerfile',
+                     self.source / 'utils/ppe42/toolchain-environment.sh',
+                     self.source / 'utils/ppe42/build-toolchain.sh'):
+            with self.subTest(path=path):
+                with path.open('a') as stream:
+                    stream.write('\n# dependency input changed\n')
+                # Put the Dockerfile edit in its dependency stage.
+                if path.name == 'Dockerfile':
+                    path.write_text('# dependency input changed\n' + path.read_text())
+                events = self.run_dev(*args)
+                self.assertEqual([e['args'][0] for e in events[previous:]], ['build', 'run'])
+                previous = len(events)
+        for changed in (('--base-image', 'fedora:44'), ('--host-compiler', 'clang')):
+            with self.subTest(changed=changed):
+                # Restore the defaults so each option independently invalidates.
+                previous = len(self.run_dev(*args))
+                events = self.run_dev(*args, *changed)
+                self.assertEqual([e['args'][0] for e in events[previous:]], ['build', 'run'])
+                previous = len(events)
+
+    def test_removed_dependency_image_is_rebuilt_even_with_prior_fingerprint(self):
+        args = ('--llvm-source', str(self.source), '--phase', 'check')
+        first = self.run_dev(*args)
+        second = self.run_dev(*args, extra_env={'MOCK_DEP_IMAGE_PRESENT': '0'})[len(first):]
+        self.assertEqual([e['args'][0] for e in second], ['build', 'run'])
+
+    def test_explicit_buildx_cache_options_still_run_builder(self):
+        args = ('--llvm-source', str(self.source), '--phase', 'check')
+        first = self.run_dev(*args)
+        second = self.run_dev(*args, '--cache-to', 'type=gha,scope=deps')[len(first):]
+        self.assertEqual(second[0]['args'][:3], ['buildx', 'build', '--load'])
+        self.assertEqual(second[1]['args'][0], 'run')
+
+    def test_failed_dependency_build_stops_before_container_run(self):
+        events = self.run_dev('--llvm-source', str(self.source), '--phase', 'check',
+                              extra_env={'FAIL_CONTAINER_BUILD': '23'}, expect=23)
+        self.assertEqual([e['args'][0] for e in events], ['build'])
 
     def staged_toolchain(self, host='linux-x86_64'):
         stage = self.forge / 'build/toolchain'
